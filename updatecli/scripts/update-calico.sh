@@ -22,19 +22,25 @@ if [ -n "$CALICO_PRIME_VERSION" ]; then
 fi
 
 if [ -n "${CALICO_OPERATOR_PRIME_VERSION:-}" ]; then
-	current_calico_operator_prime_version=$(sed -n '/^+    operator:/,/^+    imageTagOverrides:/ {
-		s|^+      version: "\(v[0-9][0-9.]*-build[0-9][0-9]*\)"$|\1|p
-	}' packages/rke2-calico/generated-changes/patch/values.yaml.patch)
+	GOCACHE='/home/runner/.cache/go-build' GOPATH='/home/runner/go' PACKAGE='rke2-calico' make prepare
+	find packages/rke2-calico/charts -name '*.orig' -delete
+	values=packages/rke2-calico/charts/values.yaml
+	current_calico_operator_prime_version=$(yq '.global.prime.operator.version // ""' "$values")
 	if [ -z "$current_calico_operator_prime_version" ]; then
-		echo "Unable to find the Calico Prime operator image version in values.yaml.patch" >&2
+		echo "Unable to find the Calico Prime operator image version in $values" >&2
 		exit 1
 	fi
 	if [ "$current_calico_operator_prime_version" != "$CALICO_OPERATOR_PRIME_VERSION" ]; then
 		echo "Updating Calico Prime operator image to $CALICO_OPERATOR_PRIME_VERSION"
-		sed -i "/^+    operator:/,/^+    imageTagOverrides:/ s/^\(+      version: \).*/\1\"$CALICO_OPERATOR_PRIME_VERSION\"/" \
-			packages/rke2-calico/generated-changes/patch/values.yaml.patch
+		# Edit via a whitespace-insensitive diff so yq's reformatting doesn't leak into the regenerated patch.
+		diff -U0 -w -b --ignore-blank-lines "$values" \
+			<(CALICO_OPERATOR_PRIME_VERSION="$CALICO_OPERATOR_PRIME_VERSION" \
+				yq '.global.prime.operator.version = strenv(CALICO_OPERATOR_PRIME_VERSION)' "$values") \
+			| patch "$values"
+		GOCACHE='/home/runner/.cache/go-build' GOPATH='/home/runner/go' PACKAGE='rke2-calico' make patch
 		IMAGES_UPDATED=true
 	fi
+	make clean
 fi
 
 if [ "$IMAGES_UPDATED" = true ]; then
