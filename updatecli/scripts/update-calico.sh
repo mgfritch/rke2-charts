@@ -9,34 +9,44 @@ trap report-error EXIT INT
 IMAGES_UPDATED=false
 CHART_UPDATED=false
 
-if [ -n "$CALICO_PRIME_VERSION" ]; then
-	current_calico_prime_version=$(sed -n '/^+    imageTagOverrides:/,/^+$/ {
-		s|^+      [^:]*: "*\(v[0-9][0-9.]*-build[0-9][0-9]*\)"*$|\1|p
-	}' packages/rke2-calico/generated-changes/patch/values.yaml.patch | sort -u)
-	if [ "$current_calico_prime_version" != "$CALICO_PRIME_VERSION" ]; then
-		echo "Updating Calico Prime images to $CALICO_PRIME_VERSION"
-		sed -i "/^+    imageTagOverrides:/,/^+$/ s/v[0-9][0-9.]*-build[0-9][0-9]*/$CALICO_PRIME_VERSION/g" \
-			packages/rke2-calico/generated-changes/patch/values.yaml.patch
-		IMAGES_UPDATED=true
-	fi
-fi
-
-if [ -n "${CALICO_OPERATOR_PRIME_VERSION:-}" ]; then
+if [ -n "$CALICO_PRIME_VERSION" ] || [ -n "${CALICO_OPERATOR_PRIME_VERSION:-}" ]; then
 	GOCACHE='/home/runner/.cache/go-build' GOPATH='/home/runner/go' PACKAGE='rke2-calico' make prepare
-	find packages/rke2-calico/charts -name '*.orig' -delete
 	values=packages/rke2-calico/charts/values.yaml
-	current_calico_operator_prime_version=$(yq '.global.prime.operator.version // ""' "$values")
-	if [ -z "$current_calico_operator_prime_version" ]; then
-		echo "Unable to find the Calico Prime operator image version in $values" >&2
-		exit 1
+	yq_expr=""
+
+	if [ -n "$CALICO_PRIME_VERSION" ]; then
+		current_calico_prime_version=$(yq '.global.prime.imageTagOverrides[]' "$values" | sort -u)
+		if [ -z "$current_calico_prime_version" ]; then
+			echo "Unable to find the Calico Prime image tag overrides in $values" >&2
+			exit 1
+		fi
+		if [ "$current_calico_prime_version" != "$CALICO_PRIME_VERSION" ]; then
+			echo "Updating Calico Prime images to $CALICO_PRIME_VERSION"
+			yq_expr="${yq_expr:+$yq_expr | }.global.prime.imageTagOverrides[] |= strenv(CALICO_PRIME_VERSION)"
+		fi
 	fi
-	if [ "$current_calico_operator_prime_version" != "$CALICO_OPERATOR_PRIME_VERSION" ]; then
-		echo "Updating Calico Prime operator image to $CALICO_OPERATOR_PRIME_VERSION"
-		# Edit via a whitespace-insensitive diff so yq's reformatting doesn't leak into the regenerated patch.
-		diff -U0 -w -b --ignore-blank-lines "$values" \
-			<(CALICO_OPERATOR_PRIME_VERSION="$CALICO_OPERATOR_PRIME_VERSION" \
-				yq '.global.prime.operator.version = strenv(CALICO_OPERATOR_PRIME_VERSION)' "$values") \
-			| patch "$values"
+
+	if [ -n "${CALICO_OPERATOR_PRIME_VERSION:-}" ]; then
+		current_calico_operator_prime_version=$(yq '.global.prime.operator.version // ""' "$values")
+		if [ -z "$current_calico_operator_prime_version" ]; then
+			echo "Unable to find the Calico Prime operator image version in $values" >&2
+			exit 1
+		fi
+		if [ "$current_calico_operator_prime_version" != "$CALICO_OPERATOR_PRIME_VERSION" ]; then
+			echo "Updating Calico Prime operator image to $CALICO_OPERATOR_PRIME_VERSION"
+			yq_expr="${yq_expr:+$yq_expr | }.global.prime.operator.version = strenv(CALICO_OPERATOR_PRIME_VERSION)"
+		fi
+	fi
+
+	if [ -n "$yq_expr" ]; then
+		# Diff yq's round-trip of the file against the edited output so only the changed values
+		# are in the diff, then apply it whitespace-insensitively to keep the file's formatting.
+		diff -U0 <(yq '.' "$values") \
+			<(CALICO_PRIME_VERSION="$CALICO_PRIME_VERSION" \
+				CALICO_OPERATOR_PRIME_VERSION="${CALICO_OPERATOR_PRIME_VERSION:-}" \
+				yq "$yq_expr" "$values") \
+			| patch -l "$values"
+		find packages/rke2-calico/charts -name '*.orig' -delete
 		GOCACHE='/home/runner/.cache/go-build' GOPATH='/home/runner/go' PACKAGE='rke2-calico' make patch
 		IMAGES_UPDATED=true
 	fi
@@ -46,11 +56,11 @@ fi
 if [ "$IMAGES_UPDATED" = true ]; then
 	package_version=$(yq '.packageVersion' packages/rke2-calico/package.yaml)
 	new_version=$(printf "%02d" $((10#$package_version + 1)))
-	sed -i "s/packageVersion:.*/packageVersion: $new_version/g" packages/rke2-calico/package.yaml
+	yq -i ".packageVersion = $new_version" packages/rke2-calico/package.yaml
 fi
 
 if [ -n "$CALICO_VERSION" ]; then
-	current_calico_version=$(sed -n 's|^url: .*/\(v[0-9.]\+\)/.*|\1|p' packages/rke2-calico/package.yaml)
+	current_calico_version=$(yq '.url | capture("/download/(?P<v>v[0-9.]+)/").v' packages/rke2-calico/package.yaml)
 	if [ "$current_calico_version" != "$CALICO_VERSION" ]; then
 		echo "Updating Calico chart to $CALICO_VERSION"
 		mkdir workdir
